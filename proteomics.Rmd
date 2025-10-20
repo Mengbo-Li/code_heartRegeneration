@@ -1,0 +1,1182 @@
+---
+title: "Heart regeneration data analysis for Rob"
+author: "Mengbo Li"
+date: "`r Sys.Date()`"
+output: 
+   html_document:
+      code_folding: show
+      toc: true
+      toc_float:
+          collapsed: false
+          smooth_scroll: false
+      toc_depth: 3
+      number_sections: true
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r global options, include = FALSE, cache = FALSE}
+options(max.print = "80", digits = 4)
+knitr::opts_chunk$set(echo = FALSE,
+                      cache = FALSE,
+                      prompt = FALSE,
+                      tidy = TRUE,
+                      comment = NA,
+                      message = FALSE,
+                      warning = FALSE, 
+                      fig.align = "center")
+```
+
+
+
+```{r}
+library(here)
+library(tidyverse)
+library(limma)
+library(ruvms)
+library(protDP)
+
+library(ggthemeML)
+library(RColorBrewer)
+library(ggpubr)
+library(DT)
+library(ggvenn)
+library(ggrepel)
+library(pheatmap)
+```
+
+```{r}
+# load data
+load(here("data/221207-Rob_heart_regeneration_proteomicsData_Clean.rda"))
+```
+
+```{r}
+# colors
+# scales::show_col(mengbo_pal("main")(15))
+cond.col <- mengbo_pal("main")(15)[c(5, 9)]
+rep.col <- mengbo_pal("main")(15)[c(1, 12)]
+reg.col <- mengbo_pal("pastel")(15)[c(1, 10, 15)]
+sig.col <- c(mengbo_pal("main")(15)[c(14, 3)], "#B4B4B4")
+```
+
+```{r}
+# utils
+source("../221218-utils.R")
+```
+
+
+# Overview
+
+In this report, we perform the following analysis for Robert Hume at USyd with Sean: 
+
+Adjusted for age, perform the DE comparison: 
+
+a) Within 6.004 - across sampling sites. Here since technically, we have only one biological replicate, I will keep all technical replicates as separate samples. 
+
+b) 6.004 versus healthy donor samples: IHD-LV, IHD-RA or /IHD-RV vs donor-LV. **After the discussion with the team, we treat samples from 6.004 as distinct biological samples despite they are from the same patient. **
+
+on both proteomics and the RNA-seq data. 
+
+
+# Proteomics analysis
+
+The proteomics data contained 15 samples, with the following sample meta data
+
+```{r}
+datatable(ptMeta)
+```
+
+For now, we are only looking at the same gender samples (all male). 
+
+
+## QC plots and normalization
+
+Missing values in proteomics data:
+
+```{r}
+pt <- log2(pt)
+ptDPC <- dpc(pt)
+# ptDPC$beta
+plotDPC(ptDPC, jitter.amount = 1/ncol(pt)/2)
+```
+
+As expected, most of the proteins that have any missing samples are those with a lower average intensity level. 
+
+The overall proportion of missing data is 
+
+```{r}
+sum(is.na(pt)) / length(pt)
+```
+
+which is not bad. 
+
+Proportion of missing samples in each protein, and filter proteins by missing proportions no more than 20%: 
+
+```{r}
+ptGenes <- mutate(ptGenes, missProp = rowMeans(is.na(pt)))
+ggplot(ptGenes, aes(x = missProp)) + 
+  geom_density(alpha = 0.4) + 
+  geom_vline(xintercept = 0.8, linetype = "dashed") + 
+  theme_bw() + 
+  labs(x = "NA%", y = "Density")
+
+ptGenes <- filter(ptGenes, missProp <= 0.8)
+ptGenes <- select(ptGenes, -missProp)
+pt <- pt[ptGenes$Gene, ]
+```
+
+After filtering, dimensions of the proteomics data become
+
+```{r}
+dim(pt)
+```
+
+
+
+RLA plots to check for the need for further normalization:
+
+```{r, fig.width=18, fig.height=6}
+ptMeta <- mutate(ptMeta, 
+                 Condition = factor(Condition, levels = c("Donor", "IHD"))) %>% 
+  arrange(Condition, bankID)
+pt <- pt[, ptMeta$samp]
+
+
+par(mfrow = c(1, 2))
+RLA(t(pt), 
+    repCol = cond.col[as.numeric(ptMeta$Condition)], 
+    smpName = paste(ptMeta$bankID, ptMeta$Region, sep = "@"), 
+    ylim = c(-2, 2), 
+    title = "Raw MaxLFQ")
+legend("topleft", 
+       legend = c("Donor", "IHD"), 
+       fill = cond.col, 
+       bty = "n", 
+       horiz = TRUE)
+
+# perform cyclic lowess normalization
+pt_cyc <- normalizeBetweenArrays(pt, method = "cyclicloess")
+RLA(t(pt_cyc), 
+    repCol = cond.col[as.numeric(ptMeta$Condition)], 
+    smpName = paste(ptMeta$bankID, ptMeta$Region, sep = "@"), 
+    ylim = c(-2, 2), 
+    title = "Cyclicloess MaxLFQ")
+legend("topleft", 
+       legend = c("Donor", "IHD"), 
+       fill = cond.col, 
+       bty = "n", 
+       horiz = TRUE)
+par(mfrow = c(1, 1))
+
+pt <- pt_cyc
+```
+
+We will continue with the cyclic loess normalized MaxLFQ values. 
+
+
+## MDS plots
+
+```{r, fig.height=4, fig.width=14}
+ptMeta <- mutate(ptMeta, region_clean = str_sub(Region, end = 2))
+prot_mds0 <- ggMDS(pt, ptMeta, uniq.id = "samp")
+
+prot_ggmds0_txt <- ggplot(prot_mds0, aes(x = x, y = y, color = Condition)) + 
+  geom_text(aes(label = bankID), size = 4) + 
+  scale_color_manual(values = cond.col) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Condition") +
+  theme_mengbo()
+
+prot_ggmds0_pt <- ggplot(prot_mds0, aes(x = x, y = y, color = Condition, shape = region_clean)) +
+  geom_point(size = 4, stroke = 1) + 
+  scale_color_manual(values = cond.col) + 
+  scale_shape_manual(values = c(16, 17, 7)) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Condition", 
+       shape = "Region") +
+  theme_mengbo()
+
+ggarrange(prot_ggmds0_txt, prot_ggmds0_pt, ncol = 2)
+
+# with ordination
+prot_mds0_ordi <- ggOrdiMDS(pt, ptMeta, uniq.id = "samp", group = "Condition", sc = 2)
+ggplot() +
+  geom_point(data = prot_mds0_ordi$df, aes(x = x, y = y, color = Condition, shape = region_clean), size = 4, stroke = 1) + 
+  scale_color_manual(values = cond.col) + 
+  scale_shape_manual(values = c(16, 17, 7)) + 
+  geom_path(data = prot_mds0_ordi$df_ell, aes(x = x, y = y, color = group), linewidth = 1, linetype = 2) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Condition", 
+       shape = "Region") +
+  theme_mengbo()
+```
+
+
+MDS looks really good - samples are separated by condition and sampling sites, the technical replications are well clustered and separated from each other with in the IHD subject too. There is no need to filter any outlying samples, will continue with all 15 samples. 
+
+
+## Samples summary
+
+After QC, dimensions of the proteomics data are
+
+```{r}
+dim(pt)
+# dim(ptMeta)
+# dim(ptGenes)
+# table(rownames(pt) == ptGenes$Gene)
+# table(colnames(pt) == ptMeta$samp)
+# pt[1:5, 1:5]
+```
+
+The proportion of missing data is
+
+```{r}
+sum(is.na(pt)) / length(pt)
+```
+
+```{r, fig.height=8, fig.width=10}
+ptMeta <- mutate(ptMeta, replication = ifelse(bankID == "6.004", "TechRep", "Biological"))
+
+# subject counts
+subj <- dplyr::select(ptMeta, bankID, Condition, region_clean) %>%
+  distinct()
+subjSummary <- ggplot(subj, aes(x = Condition, y = region_clean, color = Condition)) +
+  geom_count(alpha = 0.8) + 
+  scale_color_manual(values = cond.col) + 
+  scale_size(range = c(4, 10)) + 
+  theme_mengbo()
+subjSummary <- subjSummary + 
+  geom_text(data = ggplot_build(subjSummary)$data[[1]], 
+            aes(x = x, y = y, label = n), 
+            color = "black", 
+            size = 6) + 
+  guides(size = "none", color = "none") + 
+  labs(x = "Condition", y = "Region", color = "Condition") + 
+  ggtitle("Individual heart count")
+
+
+
+# group counts
+prot_grpSize <- ggplot(ptMeta, aes(x = Condition, fill = Condition)) +
+  geom_bar() + 
+  geom_text(aes(label = after_stat(count)), 
+            stat = "count", 
+            position = position_stack(vjust = 0.5), 
+            size = 8, fontface = 2, color = "black") + 
+  scale_fill_manual(values = cond.col) + 
+  labs(x = "Condition", y = "Sample count") + 
+  theme_mengbo()
+
+# region counts
+prot_regSize <- ggplot(ptMeta, aes(x = Condition, fill = region_clean)) +
+  geom_bar() + 
+  geom_text(aes(label = after_stat(count)), 
+            stat = "count", 
+            position = position_stack(vjust = 0.5), 
+            size = 8, fontface = 2, color = "black") + 
+  scale_fill_manual(values = reg.col) + 
+  labs(x = "Condition", y = "Sample count", fill = "Region") + 
+  theme_mengbo()
+
+
+
+# age distribution
+prot_medAge <- filter(ptMeta, !duplicated(bankID)) |> 
+  group_by(Condition) |> 
+  summarise(medage = round(median(Age), 2))
+prot_age <- filter(ptMeta, !duplicated(bankID)) |> 
+  ggplot(aes(x = Condition, y = Age, fill = Condition)) + 
+  geom_boxplot() +
+  scale_fill_manual(values = cond.col) + 
+  geom_text(data = prot_medAge, 
+            aes(x = Condition, y = medage, label = medage), 
+            size = 5, vjust = -0.4, fontface = 2) + 
+  labs(x = "Condition", y = "Age", fill = "Condition") + 
+  theme_mengbo()
+
+# all plots
+ggarrange(subjSummary, prot_grpSize, prot_regSize, prot_age, ncol = 2, nrow = 2)
+```
+
+Where all LV and RV samples are technical replicates in the IHD group. 
+
+
+
+
+## Part 1: Within 6.004 - across sampling sites
+
+Again, since we only have one subject for this comparison, technical replicates are used just as replicates. 
+
+```{r}
+ihd_ind <- str_detect(colnames(pt), "6-004")
+pt_ihd <- pt[, ihd_ind]
+# filter out proteins if it is NA in the only RA sample
+keep <- !is.na(pt_ihd[, "6-004-1_RA_Heart"])
+# table(keep)
+pt_ihd <- pt_ihd[keep, ]
+
+ptMeta_ihd <- filter(ptMeta, bankID == "6.004") |> as.data.frame()
+datatable(ptMeta_ihd)
+# table(colnames(pt_ihd) == ptMeta_ihd$samp)
+rownames(ptMeta_ihd) <- ptMeta_ihd$samp
+
+ptGenes_ihd <- filter(ptGenes, Gene %in% rownames(pt_ihd))
+# table(rownames(pt_ihd) == ptGenes_ihd$Gene)
+```
+
+There are 11 samples, belong to each site where
+
+```{r}
+table(ptMeta_ihd$region_clean)
+```
+
+Also the dimension of data used in this analysis after filtering out proteins that are missing in the only RA sample
+
+```{r}
+dim(pt_ihd)
+```
+
+
+### MDS plot
+
+```{r}
+prot_mds0_subset <- ggMDS(pt_ihd, ptMeta_ihd, uniq.id = "samp")
+
+prot_ggmds0_subset_txt <- ggplot(prot_mds0_subset, aes(x = x, y = y, color = region_clean)) + 
+  geom_text(aes(label = bankID), size = 4) + 
+  scale_color_manual(values = reg.col) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Region") +
+  theme_mengbo()
+
+prot_ggmds0_subset_pt <- ggplot(prot_mds0_subset, aes(x = x, y = y, color = region_clean)) +
+  geom_point(size = 4, stroke = 1) + 
+  scale_color_manual(values = reg.col) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Region") +
+  theme_mengbo()
+
+ggarrange(prot_ggmds0_subset_pt, prot_ggmds0_subset_txt, ncol = 2)
+
+# with ordination
+prot_mds0_subset_ordi <- ggOrdiMDS(pt_ihd, ptMeta_ihd, uniq.id = "samp", group = "region_clean", sc = 2)
+prot_ggmds0_subset_pt_ordi <- ggplot() +
+  geom_point(data = prot_mds0_subset_ordi$df, aes(x = x, y = y, color = region_clean), size = 4, stroke = 1) + 
+  scale_color_manual(values = reg.col) + 
+  geom_path(data = prot_mds0_subset_ordi$df_ell, aes(x = x, y = y, color = group), linewidth = 1, linetype = 2) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Condition", 
+       shape = "Region") +
+  theme_mengbo()
+
+ggarrange(prot_ggmds0_subset_pt, prot_ggmds0_subset_pt_ordi, ncol = 2)
+prot_ggmds0_subset_pt_ordi
+```
+
+
+
+Design matrix and contrasts for comparison where we do not adjust for age (median ages between groups are very close): 
+
+```{r}
+design_ihd <- model.matrix(~ 0 + region_clean, data = ptMeta_ihd)
+colnames(design_ihd) <- str_remove(colnames(design_ihd), "region_clean")
+contrasts_ihd <- makeContrasts(RA_minus_LV = RA - LV, 
+                               RV_minus_LV = RV - LV, 
+                               RV_minus_RA = RV - RA, 
+                               levels = design_ihd)
+contrasts_ihd
+```
+
+
+```{r}
+fit_ihd <- lmFit(pt_ihd, design_ihd)
+fit_ihd <- contrasts.fit(fit_ihd, contrasts = contrasts_ihd)
+fit_ihd <- eBayes(fit_ihd, trend = TRUE, robust = TRUE)
+
+summary(decideTests(fit_ihd))
+```
+
+
+Quite a lot of results. 
+
+
+### RA_minus_LV
+
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(fit_ihd, coef = "RA_minus_LV")
+```
+
+
+```{r}
+fit_ihd$genes <- ptGenes_ihd
+pt_RA_minus_LV <- topTable(fit_ihd, coef = "RA_minus_LV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+datatable(pt_RA_minus_LV, rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(fit_ihd, 
+            coef = "RA_minus_LV", 
+            guide = 0.05, sig.col, 
+            label.P.neg = 1e-04, lable.P.pos = 1e-04, 
+            label.logFC.neg = 0, label.logFC.pos = 0)
+```
+
+
+Top 50 DE proteins
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+plotHeatmap(pt_ihd, 
+            fit_ihd, 
+            coef = "RA_minus_LV", 
+            ptMeta_ihd, 
+            smp.keep = ptMeta_ihd$region_clean != "RV", 
+            anno.metadata = c("region_clean"), 
+            top = 50, 
+            show_rownames = FALSE)
+```
+
+
+KEGG pathway analysis (p-value cutoff = 0.01 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(prot_kegga_RA_minus_LV <- kegga(fit_ihd, 
+                                                 coef = "RA_minus_LV", 
+                                                 species = "Hs",
+                                                 geneid = "GeneID"))
+pathPval(prot_kegga_RA_minus_LV, pCutoff = 0.01)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+prot_kegga_RA_minus_LV_table <- topKEGG(prot_kegga_RA_minus_LV, number = Inf)
+
+mutate(prot_kegga_RA_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+
+GO analysis (p-value less than equal to 10e-4 in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 10
+
+suppressWarnings(prot_go_RA_minus_LV <- goana(fit_ihd, 
+                                              coef = "RA_minus_LV", 
+                                              species = "Hs",
+                                              geneid = "GeneID"))
+goPval(prot_go_RA_minus_LV, pCutoff = 1e-4)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 0.01 in either regulation direction): 
+
+```{r}
+prot_go_RA_minus_LV_table <- topGO(prot_go_RA_minus_LV, number = Inf)
+
+mutate(prot_go_RA_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 0.01 | P.Down <= 0.01) |> 
+  datatable(prot_go_RA_minus_LV_table)
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(pt_RA_minus_LV, file = here("rob_tables/proteomics/221219-RA_minus_LV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(prot_kegga_RA_minus_LV_table,
+#           file = here("rob_tables/proteomics/221222-RA_minus_LV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(prot_go_RA_minus_LV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/proteomics/221222-RA_minus_LV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+
+
+
+### RV_minus_LV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(fit_ihd, coef = "RV_minus_LV")
+```
+
+```{r}
+pt_RV_minus_LV <- topTable(fit_ihd, coef = "RV_minus_LV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC) 
+
+datatable(pt_RV_minus_LV, rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(fit_ihd, 
+            coef = "RV_minus_LV", 
+            guide = 0.05, sig.col, 
+            label.P.neg = 10^(-3.25), lable.P.pos = 10^(-3.25), 
+            label.logFC.neg = 0, label.logFC.pos = 0)
+```
+
+Top 50 DE proteins
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+plotHeatmap(pt_ihd, 
+            fit_ihd, 
+            coef = "RV_minus_LV", 
+            ptMeta_ihd, 
+            smp.keep = ptMeta_ihd$region_clean != "RA", 
+            anno.metadata = c("region_clean"), 
+            top = 50, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (p-value cutoff = 0.01 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(prot_kegga_RV_minus_LV <- kegga(fit_ihd, 
+                                                 coef = "RV_minus_LV", 
+                                                 species = "Hs",
+                                                 geneid = "GeneID"))
+pathPval(prot_kegga_RV_minus_LV, pCutoff = 0.01)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+prot_kegga_RV_minus_LV_table <- topKEGG(prot_kegga_RV_minus_LV, number = Inf)
+
+mutate(prot_kegga_RV_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+
+GO analysis (p-value less than equal to 10e-4 in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(prot_go_RV_minus_LV <- goana(fit_ihd, 
+                                              coef = "RV_minus_LV", 
+                                              species = "Hs",
+                                              geneid = "GeneID"))
+goPval(prot_go_RV_minus_LV, pCutoff = 1e-4)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 0.01 in either regulation direction): 
+
+```{r}
+prot_go_RV_minus_LV_table <- topGO(prot_go_RV_minus_LV, number = Inf)
+
+mutate(prot_go_RV_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 0.01 | P.Down <= 0.01) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(pt_RV_minus_LV, file = here("rob_tables/proteomics/221219-RV_minus_LV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(prot_kegga_RV_minus_LV_table,
+#           file = here("rob_tables/proteomics/221222-RV_minus_LV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(prot_go_RV_minus_LV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/proteomics/221222-RV_minus_LV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+
+
+
+
+
+
+### RV_minus_RA
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(fit_ihd, coef = "RV_minus_RA")
+```
+
+```{r}
+pt_RV_minus_RA <- topTable(fit_ihd, coef = "RV_minus_RA", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+datatable(pt_RV_minus_RA, rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(fit_ihd, 
+            coef = "RV_minus_RA", 
+            guide = 0.05, sig.col, 
+            label.P.neg = 10^(-4), lable.P.pos = 10^(-4), 
+            label.logFC.neg = 0, label.logFC.pos = 0)
+```
+
+Top 50 DE proteins
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+plotHeatmap(pt_ihd, 
+            fit_ihd, 
+            coef = "RV_minus_RA", 
+            ptMeta_ihd, 
+            smp.keep = ptMeta_ihd$region_clean != "LV", 
+            anno.metadata = c("region_clean"), 
+            top = 50, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (p-value cutoff = 0.01 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(prot_kegga_RV_minus_RA <- kegga(fit_ihd, 
+                                                 coef = "RV_minus_RA", 
+                                                 species = "Hs",
+                                                 geneid = "GeneID"))
+pathPval(prot_kegga_RV_minus_RA, pCutoff = 0.01)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+prot_kegga_RV_minus_RA_table <- topKEGG(prot_kegga_RV_minus_RA, number = Inf)
+
+mutate(prot_kegga_RV_minus_RA_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |>
+  datatable()
+```
+
+
+GO analysis (p-value less than equal to 10e-4 in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(prot_go_RV_minus_RA <- goana(fit_ihd, 
+                                              coef = "RV_minus_RA", 
+                                              species = "Hs",
+                                              geneid = "GeneID"))
+goPval(prot_go_RV_minus_RA, pCutoff = 1e-4)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 0.01 in either regulation direction): 
+
+```{r}
+prot_go_RV_minus_RA_table <- topGO(prot_go_RV_minus_RA, number = Inf)
+
+mutate(prot_go_RV_minus_RA_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 0.01 | P.Down <= 0.01) |> 
+  datatable()
+```
+
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(pt_RV_minus_RA, file = here("rob_tables/proteomics/221219-RV_minus_RA_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(prot_kegga_RV_minus_RA_table,
+#           file = here("rob_tables/proteomics/221222-RV_minus_RA_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(prot_go_RV_minus_RA_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/proteomics/221222-RV_minus_RA_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+
+## Part 2: 6.004 versus healthy donor samples: IHD-LV, IHD-RA or /IHD-RV vs donor-LV
+
+Design matrix and contrasts for comparison where we do not adjust for age (median ages between groups are very close): 
+
+```{r}
+ptMeta <- as.data.frame(ptMeta)
+ptMeta <- mutate(ptMeta, group = str_c(Condition, region_clean, sep = "_"))
+rownames(ptMeta) <- ptMeta$samp
+# table(ptMeta$group)
+
+design <- model.matrix(~ 0 + group, data = ptMeta)
+colnames(design) <- str_remove(colnames(design), "group")
+contrasts <- makeContrasts(IhdLV_minus_donorLV = IHD_LV - Donor_LV,
+                           IhdRA_minus_donorLV = IHD_RA - Donor_LV,
+                           IhdRV_minus_donorLV = IHD_RV - Donor_LV,
+                           levels = design)
+contrasts
+```
+
+
+
+**After the discussion with the team, we treat samples from 6.004 as distinct biological samples despite they are from the same patient. **
+
+
+```{r}
+# table(rownames(pt) == ptGenes$Gene)
+# table(colnames(pt) == ptMeta$samp)
+
+# suppressWarnings(dupcor <- duplicateCorrelation(pt, design, block = ptMeta$bankID))
+# fit <- lmFit(pt, design, block = ptMeta$bankID, correlation = dupcor$consensus.correlation)
+fit <- lmFit(pt, design)
+fit <- contrasts.fit(fit, contrasts = contrasts)
+fit <- eBayes(fit, trend = TRUE, robust = TRUE)
+summary(decideTests(fit))
+```
+
+We then get reasonable number of DEs. 
+
+
+### IhdLV_minus_donorLV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(fit, coef = "IhdLV_minus_donorLV")
+```
+
+
+
+```{r}
+fit$genes <- ptGenes
+pt_IhdLV_minus_donorLV <- topTable(fit, coef = "IhdLV_minus_donorLV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+datatable(pt_IhdLV_minus_donorLV, rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(fit, 
+            coef = "IhdLV_minus_donorLV", 
+            guide = 0.05, 
+            sig.col, 
+            label.P.neg = 10^{-3.5}, lable.P.pos = 10^{-3.5}, 
+            label.logFC.neg = 0, label.logFC.pos = 0,
+            extra.labels = c("KRT4", "NPPA"))
+```
+
+
+Top 50 DE proteins
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+
+plotHeatmap(pt, 
+            fit, 
+            coef = "IhdLV_minus_donorLV", 
+            ptMeta, 
+            smp.keep = ptMeta$group %in% c("Donor_LV", "IHD_LV"), 
+            anno.metadata = c("Condition", "region_clean"), 
+            top = 50, 
+            show_rownames = FALSE)
+```
+
+
+
+KEGG pathway analysis (p-value cutoff = 0.01 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(prot_kegga_IhdLV_minus_donorLV <- kegga(fit, 
+                                                         coef = "IhdLV_minus_donorLV", 
+                                                         species = "Hs",
+                                                         geneid = "GeneID"))
+pathPval(prot_kegga_IhdLV_minus_donorLV, pCutoff = 0.01)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+prot_kegga_IhdLV_minus_donorLV_table <- topKEGG(prot_kegga_IhdLV_minus_donorLV, number = Inf)
+
+mutate(prot_kegga_IhdLV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+GO analysis (p-value less than equal to 10e-8 in the plot) **really significant here!**
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(prot_go_IhdLV_minus_donorLV <- goana(fit, 
+                                                      coef = "IhdLV_minus_donorLV", 
+                                                      species = "Hs",
+                                                      geneid = "GeneID"))
+goPval(prot_go_IhdLV_minus_donorLV, pCutoff = 1e-8)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-4 in either regulation direction) **really significant here!**: 
+
+```{r}
+prot_go_IhdLV_minus_donorLV_table <- topGO(prot_go_IhdLV_minus_donorLV, number = Inf) 
+
+mutate(prot_go_IhdLV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-4 | P.Down <= 1e-4) |> 
+  datatable()
+```
+
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(pt_IhdLV_minus_donorLV, file = here("rob_tables/proteomics/221219-IhdLV_minus_donorLV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(prot_kegga_IhdLV_minus_donorLV_table,
+#           file = here("rob_tables/proteomics/221222-IhdLV_minus_donorLV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(prot_go_IhdLV_minus_donorLV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/proteomics/221222-IhdLV_minus_donorLV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+
+
+
+### IhdRA_minus_donorLV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(fit, coef = "IhdRA_minus_donorLV")
+```
+
+```{r}
+pt_IhdRA_minus_donorLV <- topTable(fit, coef = "IhdRA_minus_donorLV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+datatable(pt_IhdRA_minus_donorLV, rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(fit, 
+            coef = "IhdRA_minus_donorLV", 
+            guide = 0.05, 
+            sig.col, 
+            label.P.neg = 10^{-4.5}, lable.P.pos = 1e-03, 
+            label.logFC.neg = 0, label.logFC.pos = 0)
+```
+
+
+Top 50 DE proteins
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+
+plotHeatmap(pt, 
+            fit, 
+            coef = "IhdRA_minus_donorLV", 
+            ptMeta, 
+            smp.keep = ptMeta$group %in% c("Donor_LV", "IHD_RA"), 
+            anno.metadata = c("Condition", "region_clean"), 
+            top = 50, 
+            show_rownames = FALSE)
+```
+
+
+KEGG pathway analysis (p-value cutoff = 0.01 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(prot_kegga_IhdRA_minus_donorLV <- kegga(fit, 
+                                                         coef = "IhdRA_minus_donorLV", 
+                                                         species = "Hs",
+                                                         geneid = "GeneID"))
+pathPval(prot_kegga_IhdRA_minus_donorLV, pCutoff = 0.01)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+prot_kegga_IhdRA_minus_donorLV_table <- topKEGG(prot_kegga_IhdRA_minus_donorLV, number = Inf)
+
+mutate(prot_kegga_IhdRA_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+
+GO analysis (p-value less than equal to 10e-7 in the plot) **really significant here!**
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(prot_go_IhdRA_minus_donorLV <- goana(fit, 
+                                                      coef = "IhdRA_minus_donorLV", 
+                                                      species = "Hs",
+                                                      geneid = "GeneID"))
+goPval(prot_go_IhdRA_minus_donorLV, pCutoff = 1e-7)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-4 in either regulation direction) **really significant here!**: 
+
+```{r}
+prot_go_IhdRA_minus_donorLV_table <- topGO(prot_go_IhdRA_minus_donorLV, number = Inf)
+
+mutate(prot_go_IhdRA_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-4 | P.Down <= 1e-4) |> 
+  datatable()
+```
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(pt_IhdRA_minus_donorLV, file = here("rob_tables/proteomics/221219-IhdRA_minus_donorLV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(prot_kegga_IhdRA_minus_donorLV_table,
+#           file = here("rob_tables/proteomics/221222-IhdRA_minus_donorLV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(prot_go_IhdRA_minus_donorLV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/proteomics/221222-IhdRA_minus_donorLV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+
+
+
+
+### IhdRV_minus_donorLV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(fit, coef = "IhdRV_minus_donorLV")
+```
+
+```{r}
+pt_IhdRV_minus_donorLV <- topTable(fit, coef = "IhdRV_minus_donorLV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+datatable(pt_IhdRV_minus_donorLV, rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(fit, 
+            coef = "IhdRV_minus_donorLV", 
+            guide = 0.05, 
+            sig.col, 
+            label.P.neg = 10^{-2.9}, lable.P.pos = 10^{-2.9}, 
+            label.logFC.neg = 0, label.logFC.pos = 0, 
+            extra.labels = "KRT4", 
+            max.overlaps = 20) 
+```
+
+Where the largest logFC is KRT4, will add to the 
+
+Top 50 DE proteins
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+
+plotHeatmap(pt, 
+            fit, 
+            coef = "IhdRV_minus_donorLV", 
+            ptMeta, 
+            smp.keep = ptMeta$group %in% c("Donor_LV", "IHD_RV"), 
+            anno.metadata = c("Condition", "region_clean"), 
+            top = 50, 
+            show_rownames = FALSE)
+```
+
+
+
+KEGG pathway analysis (p-value cutoff = 0.01 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(prot_kegga_IhdRV_minus_donorLV <- kegga(fit, 
+                                                         coef = "IhdRV_minus_donorLV", 
+                                                         species = "Hs",
+                                                         geneid = "GeneID"))
+pathPval(prot_kegga_IhdRV_minus_donorLV, pCutoff = 0.01)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+prot_kegga_IhdRV_minus_donorLV_table <- topKEGG(prot_kegga_IhdRV_minus_donorLV, number = Inf)
+
+mutate(prot_kegga_IhdRV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+
+GO analysis (p-value less than equal to 10e-4 in the plot) **really significant here!**
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+
+suppressWarnings(prot_go_IhdRV_minus_donorLV <- goana(fit, 
+                                                      coef = "IhdRV_minus_donorLV", 
+                                                      species = "Hs",
+                                                      geneid = "GeneID"))
+goPval(prot_go_IhdRV_minus_donorLV, pCutoff = 1e-4)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-3 in either regulation direction) **really significant here!**: 
+
+```{r}
+prot_go_IhdRV_minus_donorLV_table <- topGO(prot_go_IhdRV_minus_donorLV, number = Inf)
+
+mutate(prot_go_IhdRV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-3 | P.Down <= 1e-3) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(pt_IhdRV_minus_donorLV, file = here("rob_tables/proteomics/221219-IhdRV_minus_donorLV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(prot_kegga_IhdRV_minus_donorLV_table,
+#           file = here("rob_tables/proteomics/221222-IhdRV_minus_donorLV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(prot_go_IhdRV_minus_donorLV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/proteomics/221222-IhdRV_minus_donorLV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+
+
+
+
+
+<br><br><br><br><br><br><br><br><br><br><br><br>
+
+
+
+
+
+
+# RNA-seq analysis on the same samples
+
+TBA. 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<br><br><br><br><br><br><br><br><br><br><br><br><br>
+
+
+
+# Session information
+
+```{r}
+sessioninfo::session_info()
+```

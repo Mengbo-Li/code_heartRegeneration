@@ -1,0 +1,1159 @@
+---
+title: "Heart regeneration data analysis for Rob"
+author: "Mengbo Li"
+date: "`r Sys.Date()`"
+output: 
+   html_document:
+      code_folding: show
+      toc: true
+      toc_float:
+          collapsed: false
+          smooth_scroll: false
+      toc_depth: 3
+      number_sections: true
+editor_options: 
+  chunk_output_type: console
+---
+
+
+```{r global options, include = FALSE, cache = FALSE}
+options(max.print = "80", digits = 4)
+knitr::opts_chunk$set(echo = FALSE,
+                      cache = FALSE,
+                      prompt = FALSE,
+                      tidy = TRUE,
+                      comment = NA,
+                      message = FALSE,
+                      warning = FALSE, 
+                      fig.align = "center")
+```
+
+
+
+```{r}
+library(here)
+library(tidyverse)
+library(edgeR)
+library(ggthemeML)
+library(RColorBrewer)
+library(ggpubr)
+library(DT)
+library(ggvenn)
+library(ggrepel)
+library(pheatmap)
+```
+
+```{r}
+# load data
+load("230424-Rob_heart_regeneration_RNAdata_Clean.rda")
+```
+
+```{r}
+# colors
+# scales::show_col(mengbo_pal("main")(15))
+cond.col <- mengbo_pal("main")(15)[c(5, 9)]
+rep.col <- mengbo_pal("main")(15)[c(1, 12)]
+reg.col <- mengbo_pal("pastel")(15)[c(1, 10, 15)]
+names(reg.col) <- c("LV", "RA", "RV")
+sig.col <- c(mengbo_pal("main")(15)[c(14, 3)], "#B4B4B4")
+names(sig.col) <- c("Up", "Down", "InSig")
+```
+
+```{r}
+# utils
+source("../221218-utils.R")
+```
+
+# Overview
+
+In this report, we perform the following analysis for Robert Hume at USyd with Sean: 
+
+Adjusted for age, perform the DE comparison: 
+
+a) Within 6.004 - across sampling sites. Here since technically, we have only one biological replicate, I will keep all technical replicates as separate samples. 
+
+b) 6.004 versus healthy donor samples: IHD-LV, IHD-RA or /IHD-RV vs donor-LV. **After the discussion with the team, we treat samples from 6.004 as distinct biological samples despite they are from the same patient. **
+
+on **RNA-seq** data. 
+
+Note that we only look at the **male** sample here. 
+
+
+
+# Data QC
+
+```{r}
+# filter for only male samples
+keep <- filter(y$samples, Sex == "M")$sample
+y <- y[, keep]
+# add group information
+y$samples <- mutate(y$samples, Condition = ifelse(Condition == "IHD_donor", "IHD", Condition)) |> 
+  mutate(group = str_c(Condition, Region, sep = "_"))  |> 
+  select(-bankID.raw)
+datatable(y$samples, rownames = FALSE)
+```
+
+
+## Gene filtering
+
+### By location
+
+Check the distribution of gene types by chromosomal location to filter the genes:
+
+```{r}
+table(y$genes$chromosome)
+```
+
+Check the percentage of reads in a few types of genes out of all annotated genes: MT/unknown locations/rRNA genes
+
+```{r}
+#| fig.width: 7
+#| fig.height: 4
+par(mfrow = c(1, 2))
+barcol <- mengbo_pal("cool")(10)[as.numeric(as.factor(y$samples$bankID))]
+# MT
+mtDist <- colSums(y$counts[y$genes$chromosome == "MT", ])/y$samples$lib.size
+barplot(mtDist, las = 2, cex.names = 0.6, col = barcol, main = "Read% from MT")
+## unknown location
+unDist <- colSums(y$counts[y$genes$chromosome == "Un", ])/y$samples$lib.size
+barplot(unDist, las = 2, cex.names = 0.6, col = barcol, main = "Read% from unknown locations")
+```
+
+Quite high mitochondrial gene reads for quite a few samples??
+
+### By gene type
+
+```{r}
+#| fig.width: 5
+#| fig.height: 4
+table(y$genes$type_of_gene)
+## rRNA
+rRnaDist <- colSums(y$counts[y$genes$type_of_gene == "rRNA", ])/y$samples$lib.size
+barplot(rRnaDist, las = 2, cex.names = 0.6, col = barcol, main = "Read% from rRNA genes")
+```
+
+### Marker genes
+
+Check the expression of Y chromosomal genes as these are all male samples
+
+```{r}
+#| fig.width: 12
+#| fig.height: 12
+
+y_cpm <- cpm(y, normalized.lib.sizes = FALSE, log = FALSE)
+# y_rpkm <- rpkm(y, gene.length = y$genes$Length, normalized.lib.sizes = FALSE, log = FALSE)
+par(mfrow = c(5, 5))
+ygenes <- filter(y$genes, chromosome == "Y", type_of_gene == "protein-coding")
+for (ii in ygenes$Symbol) {
+  barplot(y_cpm[y$genes$Symbol == ii, ], las = 2, cex.names = 0.4, col = barcol, main = paste("CPM of ", ii, sep = ""))
+}
+```
+
+Notice that S7_4049 consistently has no Y-chromosome gene expressed. 
+
+### Filter genes
+
+Regardless, we carry on with filtering out genes that are
+
+(1) rRNA, pseudo genes, unknown genes and other genes (by gene type) 
+
+(2) mitochondrial and unknown location (by gene location)
+
+```{r}
+keepGene <- dplyr::filter(y$genes, !(type_of_gene %in% c("rRNA", "pseudo", "unknown", "other"))) %>%
+  dplyr::filter(!(chromosome %in% c("MT", "Un")))
+keepGeneid <- rownames(y$counts) %in% keepGene$GeneID
+y <- y[keepGeneid, , keep.lib.size = FALSE]
+dim(y)
+```
+
+Then we further filter by expression and apply TMM normalisation:
+
+```{r}
+#| fig.width: 7
+#| fig.height: 4
+
+keep <- filterByExpr(y)
+y0 <- y[keep, , keep.lib.size = FALSE]
+dim(y0)
+y0 <- calcNormFactors(y0)
+par(mfrow = c(1, 2))
+barplot(y0$samples$norm.factors, names = rownames(y0$samples), las = 2, cex.names = 0.6, col = barcol, main = "TMM normalisation factor")
+```
+
+## Sample filtering
+
+### MDS plots
+
+```{r}
+#| fig.width: 14
+#| fig.height: 4
+
+mds0 <- plotMDS(y0, plot = FALSE)
+mdsDF0 <- data.frame(x = mds0$x, y = mds0$y) %>% cbind(y0$samples)
+
+mds0_p1 <- ggplot(data = mdsDF0, aes(x = x, y = y)) + 
+  geom_point(aes(shape = Region, color = Condition), size = 3) + 
+  labs(x = "Dim 1", y = "Dim 2", color = "Condition", shape = "Region") + 
+  scale_shape_manual(values = c(16, 17, 7)) + 
+  scale_color_manual(values = cond.col) + 
+  theme_mengbo()
+
+mds0_p2 <- ggplot(data = mdsDF0, aes(x = x, y = y)) + 
+  geom_text(aes(label = y0$samples$sample, color = Condition), size = 3, fontface = 2) +
+  labs(x = "Dim 1", y = "Dim 2", color = "Condition", shape = "Region") + 
+  scale_shape_manual(values = c(16, 17, 7)) + 
+  scale_color_manual(values = cond.col) + 
+  theme_mengbo()
+
+ggarrange(mds0_p1, mds0_p2, nrow = 1, ncol = 2)
+
+
+# with ordination
+mds0_ordi <- ggOrdiMDS_simple(mdsDF0, group.ell = "Condition", sc = 1)
+ggplot() +
+  geom_point(data = mds0_ordi$df, aes(x = x, y = y, color = Condition, shape = Region), size = 4, stroke = 1) + 
+  scale_color_manual(values = cond.col) + 
+  scale_shape_manual(values = c(16, 17, 7)) + 
+  geom_path(data = mds0_ordi$df_ell, aes(x = x, y = y, color = group.ell), linewidth = 1, linetype = 2) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Condition", 
+       shape = "Region") +
+  theme_mengbo()
+```
+
+Amongst all samples included in this study, samples are well separated by the condition (IHD vs donor), however, the RA samples are very different from the rest of the samples, although there is only one IHD subject. His RA samples are further away from his LV or RV samples than they are from LV samples from other subjects. Although, there does not seem to be a need to filter out samples (outliers). Will proceed with all these samples. 
+
+
+## Samples summary
+
+After QC, dimensions of the proteomics data are
+
+```{r}
+dim(y0)
+# dim(y0$samples)
+# dim(y0$genes)
+# table(rownames(y0) == y0$genes$GeneID)
+# table(colnames(y0) == y0$samples$sample)
+# y0[1:5, 1:5]
+```
+
+```{r, fig.height=8, fig.width=10}
+meta <- mutate(y0$samples, replication = ifelse(bankID == "6.004", "TechRep", "Biological"))
+
+# subject counts
+subj <- dplyr::select(meta, bankID, Condition, Region) %>%
+  distinct()
+subjSummary <- ggplot(subj, aes(x = Condition, y = Region, color = Condition)) +
+  geom_count(alpha = 0.8) + 
+  scale_color_manual(values = cond.col) + 
+  scale_size(range = c(4, 10)) + 
+  theme_mengbo()
+subjSummary <- subjSummary + 
+  geom_text(data = ggplot_build(subjSummary)$data[[1]], 
+            aes(x = x, y = y, label = n), 
+            color = "black", 
+            size = 6) + 
+  guides(size = "none", color = "none") + 
+  labs(x = "Condition", y = "Region", color = "Condition") + 
+  ggtitle("Individual heart count")
+
+# compare with subjects included in proteomics
+load(here("data/221207-Rob_heart_regeneration_proteomicsData_Clean.rda"))
+rm(pt, ptGenes)
+subjOverlap <- ggvenn(list(Proteomics = unique(ptMeta$bankID), RNAseq = unique(meta$bankID)))
+
+# group counts
+grpSize <- ggplot(meta, aes(x = Condition, fill = Condition)) +
+  geom_bar() + 
+  geom_text(aes(label = after_stat(count)), 
+            stat = "count", 
+            position = position_stack(vjust = 0.5), 
+            size = 8, fontface = 2, color = "black") + 
+  scale_fill_manual(values = cond.col) + 
+  labs(x = "Condition", y = "Sample count") + 
+  theme_mengbo()
+
+# region counts
+regSize <- ggplot(meta, aes(x = Condition, fill = Region)) +
+  geom_bar() + 
+  geom_text(aes(label = after_stat(count)), 
+            stat = "count", 
+            position = position_stack(vjust = 0.5), 
+            size = 8, fontface = 2, color = "black") + 
+  scale_fill_manual(values = reg.col) + 
+  labs(x = "Condition", y = "Sample count", fill = "Region") + 
+  theme_mengbo()
+
+# age distribution
+medAge <- filter(meta, !duplicated(bankID)) |> 
+  group_by(Condition) |> 
+  summarise(medage = round(median(Age), 2))
+ageDist <- filter(meta, !duplicated(bankID)) |> 
+  ggplot(aes(x = Condition, y = Age, fill = Condition)) + 
+  geom_boxplot() +
+  scale_fill_manual(values = cond.col) + 
+  geom_text(data = medAge, 
+            aes(x = Condition, y = medage, label = medage), 
+            size = 5, vjust = -0.4, fontface = 2) + 
+  labs(x = "Condition", y = "Age", fill = "Condition") + 
+  theme_mengbo()
+
+# all plots
+ggarrange(subjSummary, subjOverlap, grpSize, regSize, ageDist, ncol = 3, nrow = 2)
+```
+
+Where all samples are technical replicates in the IHD group/subject (as there is only one IHD subject).
+
+
+
+# Part I: Within 6.004 - across sampling sites
+
+Again, since we only have one subject for this comparison, technical replicates are used just as (biological) replicates. 
+
+```{r}
+ihdSmps <- filter(y0$samples, bankID == "6.004")$sample
+yihd <- y
+yihd <- yihd[, ihdSmps]
+# dim(yihd)
+
+table(yihd$samples$Region)
+```
+
+Then we filter by expression and apply TMM normalisation (unlike in the previous section where TMM and filtering by expression were done on the whole dataset) on the subset data
+
+```{r}
+keep <- filterByExpr(yihd)
+yihd0 <- yihd[keep, , keep.lib.size = FALSE]
+dim(yihd0)
+yihd0 <- calcNormFactors(yihd0)
+yihd0_logcpm <- cpm(yihd0, normalized.lib.sizes = TRUE, log = TRUE)
+
+par(mfrow = c(1, 2))
+barplot(yihd0$samples$norm.factors, names = rownames(yihd0$samples), 
+        las = 2, cex.names = 0.6, 
+        col = reg.col[as.numeric(as.factor(yihd0$samples$Region))], 
+        main = "TMM normalisation factor")
+legend("topright", legend = unique(as.factor(yihd0$samples$Region)), fill = reg.col, bty = "n")
+```
+
+## MDS plot
+
+```{r}
+#| fig.width: 14
+#| fig.height: 4
+mds_ihd <- plotMDS(yihd0, plot = FALSE)
+mds_ihdDF <- data.frame(x = mds_ihd$x, y = mds_ihd$y) |> 
+  cbind(yihd0$samples)
+
+mds_ihd_p1 <- ggplot(data = mds_ihdDF, aes(x = x, y = y)) + 
+  geom_point(aes(color = Region), size = 3) + 
+  labs(x = "Dim 1", y = "Dim 2", color = "Region") + 
+  scale_color_manual(values = reg.col) + 
+  theme_mengbo()
+
+mds_ihd_p2 <- ggplot(data = mds_ihdDF, aes(x = x, y = y)) +
+  geom_text(aes(label = yihd0$samples$sample, color = Region), size = 3, fontface = 2) +
+  labs(x = "Dim 1", y = "Dim 2", color = "Region") + 
+  scale_color_manual(values = reg.col) + 
+  theme_mengbo()
+
+ggarrange(mds_ihd_p1, mds_ihd_p2, nrow = 1, ncol = 2)
+
+# with ordination
+mds0_subset_ordi <- ggOrdiMDS_simple(mds_ihdDF, group.ell = "Region", sc = 1.5, lambda = TRUE)
+ggplot() +
+  geom_point(data = mds0_subset_ordi$df, aes(x = x, y = y, color = Region), size = 4, stroke = 1) + 
+  scale_color_manual(values = reg.col) + 
+  geom_path(data = mds0_subset_ordi$df_ell, aes(x = x, y = y, color = group.ell), linewidth = 1, linetype = 2) + 
+  labs(x = "Leading logFC dim 1", 
+       y = "Leading logFC dim 2", 
+       color = "Condition", 
+       shape = "Region") +
+  theme_mengbo()
+```
+
+Design matrix and contrasts for comparison where we do not adjust for age (median ages between groups are very close): 
+
+```{r}
+design_ihd <- model.matrix(~ 0 + Region, data = yihd0$samples)
+colnames(design_ihd) <- str_remove(colnames(design_ihd), "Region")
+contrasts_ihd <- makeContrasts(RA_minus_LV = RA - LV, 
+                               RV_minus_LV = RV - LV, 
+                               RV_minus_RA = RV - RA, 
+                               levels = design_ihd)
+contrasts_ihd
+```
+
+## Dispersion (BCV)
+
+```{r}
+yihd0 <- estimateDisp(yihd0, design = design_ihd, robust = TRUE)
+yihd0$common.dispersion
+summary(yihd0$prior.df)
+plotBCV(yihd0)
+```
+
+## QL dispersion
+
+```{r}
+qfit_yihd0 <- glmQLFit(yihd0, design = design_ihd, robust = TRUE)
+summary(qfit_yihd0$df.prior)
+plotQLDisp(qfit_yihd0)
+```
+
+
+## Differential analysis by voom
+
+```{r}
+v_ihd <- voom(yihd0, design = design_ihd, plot = TRUE)
+v_ihdFit <- lmFit(v_ihd, design = design_ihd)
+v_ihdFit <- contrasts.fit(v_ihdFit, contrasts = contrasts_ihd)
+v_ihdFit <- eBayes(v_ihdFit, robust = TRUE)
+# plotSA(v_ihdFit)
+# summary(v_ihdFit$df.prior)
+# table(v_ihdFit$df.residual)
+
+dt_ihd <- decideTests(v_ihdFit)
+summary(dt_ihd)
+```
+
+
+### RA_minus_LV
+
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(v_ihdFit, coef = "RA_minus_LV")
+```
+
+
+```{r}
+ihd_RA_minus_LV <- topTable(v_ihdFit, coef = "RA_minus_LV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+filter(ihd_RA_minus_LV, adj.P.Val <= 0.05) |> 
+  datatable(rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(v_ihdFit, 
+            coef = "RA_minus_LV", 
+            guide = 0.05, sig.col, 
+            label.P.neg = 1e-10, lable.P.pos = 1e-10, 
+            label.logFC.neg = 0, label.logFC.pos = 0,
+            extra.labels = "BMP10", 
+            max.overlaps = 100)
+```
+
+
+Top 100 DE genes
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+
+# heatmap
+# normalised log2cpm
+plotHeatmap(yihd0_logcpm, 
+            v_ihdFit, 
+            coef = "RA_minus_LV", 
+            yihd0$samples, 
+            smp.keep = yihd0$samples$Region != "RV", 
+            anno.metadata = c("Region"), 
+            anno.color = list(Region = reg.col, DE = sig.col), 
+            top = 100, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (top 25 up or down by p-value in the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(ihd_kegga_RA_minus_LV <- kegga(v_ihdFit, 
+                                                coef = "RA_minus_LV", 
+                                                species = "Hs",
+                                                geneid = "GeneID"))
+pathPval(ihd_kegga_RA_minus_LV, pCutoff = 1e-4, topUpN = 25, topDownN = 25)
+```
+
+KEGG pathway analysis table:
+
+```{r}
+ihd_kegga_RA_minus_LV_table <- topKEGG(ihd_kegga_RA_minus_LV, number = Inf)
+
+mutate(ihd_kegga_RA_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+
+GO analysis (top 25 up and/or down in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 10
+
+suppressWarnings(ihd_go_RA_minus_LV <- goana(v_ihdFit, 
+                                             coef = "RA_minus_LV", 
+                                             species = "Hs",
+                                             geneid = "GeneID"))
+goPval(ihd_go_RA_minus_LV, pCutoff = 0.05, topUpN = 25, topDownN = 25)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-10 in either regulation direction): 
+
+```{r}
+ihd_go_RA_minus_LV_table <- topGO(ihd_go_RA_minus_LV, number = Inf)
+
+mutate(ihd_go_RA_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-10 | P.Down <= 1e-10) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(ihd_RA_minus_LV, file = here("rob_tables/rnaseq/230613-RA_minus_LV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(ihd_kegga_RA_minus_LV_table,
+#           file = here("rob_tables/rnaseq/230613-RA_minus_LV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(ihd_go_RA_minus_LV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/rnaseq/230613-RA_minus_LV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+### RV_minus_LV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(v_ihdFit, coef = "RV_minus_LV")
+```
+
+```{r}
+ihd_RV_minus_LV <- topTable(v_ihdFit, coef = "RV_minus_LV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC) 
+
+filter(ihd_RV_minus_LV, adj.P.Val <= 0.05) |> 
+  datatable(rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(v_ihdFit, 
+            coef = "RV_minus_LV", 
+            guide = 0.05, sig.col, 
+            label.P.neg = 1e-6, lable.P.pos = 1e-6, 
+            label.logFC.neg = 0, label.logFC.pos = 0,
+            max.overlaps = 100)
+```
+
+
+Top 100 DE genes
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+
+# heatmap
+# normalised log2cpm
+plotHeatmap(yihd0_logcpm, 
+            v_ihdFit, 
+            coef = "RV_minus_LV", 
+            yihd0$samples, 
+            smp.keep = yihd0$samples$Region != "RA", 
+            anno.metadata = c("Region"), 
+            anno.color = list(Region = reg.col, DE = sig.col), 
+            top = 100, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (top 25 up or down by p-value in the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(ihd_kegga_RV_minus_LV <- kegga(v_ihdFit, 
+                                                coef = "RV_minus_LV", 
+                                                species = "Hs",
+                                                geneid = "GeneID"))
+pathPval(ihd_kegga_RV_minus_LV, pCutoff = 1e-3, topUpN = 25, topDownN = 25)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+ihd_kegga_RV_minus_LV_table <- topKEGG(ihd_kegga_RV_minus_LV, number = Inf)
+
+mutate(ihd_kegga_RV_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+
+GO analysis (top 25 up or down by p-value in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(ihd_go_RV_minus_LV <- goana(v_ihdFit, 
+                                             coef = "RV_minus_LV", 
+                                             species = "Hs",
+                                             geneid = "GeneID"))
+goPval(ihd_go_RV_minus_LV, pCutoff = 1e-4, topUpN = 25, topDownN = 25)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-5 in either regulation direction): 
+
+```{r}
+ihd_go_RV_minus_LV_table <- topGO(ihd_go_RV_minus_LV, number = Inf)
+
+mutate(ihd_go_RV_minus_LV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-5 | P.Down <= 1e-5) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(ihd_RV_minus_LV, file = here("rob_tables/rnaseq/230613-RV_minus_LV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(ihd_kegga_RV_minus_LV_table,
+#           file = here("rob_tables/rnaseq/230613-RV_minus_LV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(ihd_go_RV_minus_LV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/rnaseq/230613-RV_minus_LV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+### RV_minus_RA
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(v_ihdFit, coef = "RV_minus_RA")
+```
+
+```{r}
+ihd_RV_minus_RA <- topTable(v_ihdFit, coef = "RV_minus_RA", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+filter(ihd_RV_minus_RA, adj.P.Val <= 0.05) |> 
+  datatable(rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(v_ihdFit, 
+            coef = "RV_minus_RA", 
+            guide = 0.05, sig.col, 
+            label.P.neg = 1e-10, lable.P.pos = 1e-10, 
+            label.logFC.neg = 0, label.logFC.pos = 0,
+            max.overlaps = 100)
+```
+
+
+Top 100 DE genes
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# heatmap
+# normalised log2cpm
+plotHeatmap(yihd0_logcpm, 
+            v_ihdFit, 
+            coef = "RV_minus_RA", 
+            yihd0$samples, 
+            smp.keep = yihd0$samples$Region != "LV", 
+            anno.metadata = c("Region"), 
+            anno.color = list(Region = reg.col, DE = sig.col), 
+            top = 100, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (top 25 up or down by p-value in the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(ihd_kegga_RV_minus_RA <- kegga(v_ihdFit, 
+                                                coef = "RV_minus_RA", 
+                                                species = "Hs",
+                                                geneid = "GeneID"))
+pathPval(ihd_kegga_RV_minus_RA, pCutoff = 1e-2, topUpN = 25, topDownN = 25)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+ihd_kegga_RV_minus_RA_table <- topKEGG(ihd_kegga_RV_minus_RA, number = Inf)
+
+mutate(ihd_kegga_RV_minus_RA_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |>
+  datatable()
+```
+
+GO analysis (top 25 up or down by p-value in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(ihd_go_RV_minus_RA <- goana(v_ihdFit, 
+                                             coef = "RV_minus_RA", 
+                                             species = "Hs",
+                                             geneid = "GeneID"))
+goPval(ihd_go_RV_minus_RA, pCutoff = 1e-4, topUpN = 25, topDownN = 25)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-8 in either regulation direction): 
+
+```{r}
+ihd_go_RV_minus_RA_table <- topGO(ihd_go_RV_minus_RA, number = Inf)
+
+mutate(ihd_go_RV_minus_RA_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-8 | P.Down <= 1e-8) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(ihd_RV_minus_RA, file = here("rob_tables/rnaseq/230613-RV_minus_RA_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(ihd_kegga_RV_minus_RA_table,
+#           file = here("rob_tables/rnaseq/230613-RV_minus_RA_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(ihd_go_RV_minus_RA_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/rnaseq/230613-RV_minus_RA_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+# Part 2: 6.004 versus healthy donor samples: IHD-LV, IHD-RA or /IHD-RV vs donor-LV
+
+## MDS plot
+
+Use all samples, so the MDS plot (the same as the first section, printed again here)
+
+```{r}
+#| fig.width: 14
+#| fig.height: 4
+ggarrange(mds0_p1, mds0_p2, nrow = 1, ncol = 2)
+```
+
+IHD-RA samples are very distince from everything else. 
+
+Design matrix and contrasts for comparison where we do not adjust for age (median ages between groups are very close): 
+
+```{r}
+design <- model.matrix(~ 0 + group, data = y0$samples)
+colnames(design) <- str_remove(colnames(design), "group")
+contrasts <- makeContrasts(IhdLV_minus_donorLV = IHD_LV - Donor_LV,
+                           IhdRA_minus_donorLV = IHD_RA - Donor_LV,
+                           IhdRV_minus_donorLV = IHD_RV - Donor_LV,
+                           levels = design)
+contrasts
+```
+
+**After the discussion with the team, we treat samples from 6.004 as distinct biological samples despite they are from the same patient. **
+
+## Dispersion (BCV)
+
+```{r}
+y0 <- estimateDisp(y0, design = design, robust = TRUE)
+y0$common.dispersion
+summary(y0$prior.df)
+plotBCV(y0)
+```
+
+## QL dispersion
+
+```{r}
+qfit_y0 <- glmQLFit(y0, design = design, robust = TRUE)
+summary(qfit_y0$df.prior)
+plotQLDisp(qfit_y0)
+```
+
+
+## Differential analysis by voom
+
+```{r}
+vfit <- voom(y0, design = design, plot = TRUE)
+vfit <- lmFit(vfit, design = design)
+vfit <- contrasts.fit(vfit, contrasts = contrasts)
+vfit <- eBayes(vfit, robust = TRUE)
+# plotSA(vfit)
+# summary(vfit$df.prior)
+# table(vfit$df.residual)
+
+dt <- decideTests(vfit)
+summary(dt)
+```
+
+
+### IhdLV_minus_donorLV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(vfit, coef = "IhdLV_minus_donorLV")
+```
+
+
+
+```{r}
+fit_IhdLV_minus_donorLV <- topTable(vfit, coef = "IhdLV_minus_donorLV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+filter(fit_IhdLV_minus_donorLV, adj.P.Val <= 0.05) |> 
+  datatable(rownames = FALSE) |> 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(vfit, 
+            coef = "IhdLV_minus_donorLV", 
+            guide = 0.05, 
+            sig.col, 
+            label.P.neg = 10^{-4.5}, lable.P.pos = 10^{-4.5}, 
+            label.logFC.neg = 0, label.logFC.pos = 0, 
+            max.overlaps = 100)
+```
+
+Top 100 DE genes
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+
+# heatmap
+y0_logcpm <- cpm(y0, normalized.lib.sizes = TRUE, log = TRUE)
+
+plotHeatmap(y0_logcpm, 
+            vfit, 
+            coef = "IhdLV_minus_donorLV", 
+            y0$samples, 
+            smp.keep = y0$samples$group %in% c("Donor_LV", "IHD_LV"), 
+            anno.metadata = c("Condition", "Region"), 
+            top = 100, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (p-value cutoff = 1e-4 for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(fit_kegga_IhdLV_minus_donorLV <- kegga(vfit, 
+                                                        coef = "IhdLV_minus_donorLV", 
+                                                        species = "Hs",
+                                                        geneid = "GeneID"))
+pathPval(fit_kegga_IhdLV_minus_donorLV, pCutoff = 1e-4)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+fit_kegga_IhdLV_minus_donorLV_table <- topKEGG(fit_kegga_IhdLV_minus_donorLV, number = Inf)
+
+mutate(fit_kegga_IhdLV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+GO analysis (top 25 up or down by p-value in the plot) 
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(fit_go_IhdLV_minus_donorLV <- goana(vfit, 
+                                                     coef = "IhdLV_minus_donorLV", 
+                                                     species = "Hs",
+                                                     geneid = "GeneID"))
+goPval(fit_go_IhdLV_minus_donorLV, pCutoff = 1e-25, topUpN = 25, topDownN = 25)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-10 in either regulation direction) **really significant here!**: 
+
+```{r}
+fit_go_IhdLV_minus_donorLV_table <- topGO(fit_go_IhdLV_minus_donorLV, number = Inf) 
+
+mutate(fit_go_IhdLV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-10 | P.Down <= 1e-10) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(fit_IhdLV_minus_donorLV, file = here("rob_tables/rnaseq/230613-IhdLV_minus_donorLV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(fit_kegga_IhdLV_minus_donorLV_table,
+#           file = here("rob_tables/rnaseq/230613-IhdLV_minus_donorLV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(fit_go_IhdLV_minus_donorLV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/rnaseq/230613-IhdLV_minus_donorLV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+### IhdRA_minus_donorLV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(vfit, coef = "IhdRA_minus_donorLV")
+```
+
+```{r}
+fit_IhdRA_minus_donorLV <- topTable(vfit, coef = "IhdRA_minus_donorLV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+filter(fit_IhdRA_minus_donorLV, adj.P.Val < 0.05) |> 
+  datatable(rownames = FALSE) %>% 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(vfit, 
+            coef = "IhdRA_minus_donorLV", 
+            guide = 0.05, 
+            sig.col, 
+            label.P.neg = 1e-10, lable.P.pos = 1e-10, 
+            label.logFC.neg = 0, label.logFC.pos = 0)
+```
+
+
+Top 100 DE genes
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+
+# heatmap
+plotHeatmap(y0_logcpm, 
+            vfit, 
+            coef = "IhdRA_minus_donorLV", 
+            y0$samples, 
+            smp.keep = y0$samples$group %in% c("Donor_LV", "IHD_RA"), 
+            anno.metadata = c("Condition", "Region"), 
+            top = 100, 
+            show_rownames = FALSE)
+```
+
+
+
+KEGG pathway analysis (top 25 up or down for the plot, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(fit_kegga_IhdRA_minus_donorLV <- kegga(vfit, 
+                                                        coef = "IhdRA_minus_donorLV", 
+                                                        species = "Hs",
+                                                        geneid = "GeneID"))
+pathPval(fit_kegga_IhdRA_minus_donorLV, pCutoff = 1e-4, topUpN = 25, topDownN = 25)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+fit_kegga_IhdRA_minus_donorLV_table <- topKEGG(fit_kegga_IhdRA_minus_donorLV, number = Inf)
+
+mutate(fit_kegga_IhdRA_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+GO analysis (p-value less than equal to 10e-7 in the plot) 
+
+```{r}
+#| fig-width: 10
+#| fig-height: 8
+
+suppressWarnings(fit_go_IhdRA_minus_donorLV <- goana(vfit, 
+                                                     coef = "IhdRA_minus_donorLV", 
+                                                     species = "Hs",
+                                                     geneid = "GeneID"))
+goPval(fit_go_IhdRA_minus_donorLV, pCutoff = 1e-20, topDownN = 25, topUpN = 25)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-10 in either regulation direction): 
+
+```{r}
+fit_go_IhdRA_minus_donorLV_table <- topGO(fit_go_IhdRA_minus_donorLV, number = Inf)
+
+mutate(fit_go_IhdRA_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-10 | P.Down <= 1e-10) |> 
+  datatable()
+```
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(fit_IhdRA_minus_donorLV, file = here("rob_tables/rnaseq/230613-IhdRA_minus_donorLV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(fit_kegga_IhdRA_minus_donorLV_table,
+#           file = here("rob_tables/rnaseq/230613-IhdRA_minus_donorLV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(fit_go_IhdRA_minus_donorLV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/rnaseq/230613-IhdRA_minus_donorLV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+### IhdRV_minus_donorLV
+
+```{r}
+#| fig.height: 4
+#| fig.width: 6
+
+# DE summary
+deBar(vfit, coef = "IhdRV_minus_donorLV")
+```
+
+```{r}
+fit_IhdRV_minus_donorLV <- topTable(vfit, coef = "IhdRV_minus_donorLV", number = Inf, sort.by = "P") %>% 
+  mutate(FC = unlog2FC(logFC), .after = logFC)
+
+filter(fit_IhdRV_minus_donorLV, adj.P.Val < 0.05) |> 
+  datatable(rownames = FALSE) |> 
+  formatSignif(columns = c("logFC", "FC", "AveExpr", "t", "P.Value", "adj.P.Val", "B"), digits = 2)
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+# volcano plot
+plotVolcano(vfit, 
+            coef = "IhdRV_minus_donorLV", 
+            guide = 0.05, 
+            sig.col, 
+            label.P.neg = 1e-5, lable.P.pos = 1e-5, 
+            label.logFC.neg = 0, label.logFC.pos = 0, 
+            max.overlaps = 20) 
+```
+
+Top 100 DE genes
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+
+# heatmap
+plotHeatmap(y0_logcpm, 
+            vfit, 
+            coef = "IhdRV_minus_donorLV", 
+            y0$samples, 
+            smp.keep = y0$samples$group %in% c("Donor_LV", "IHD_RV"), 
+            anno.metadata = c("Condition", "Region"), 
+            top = 100, 
+            show_rownames = FALSE)
+```
+
+KEGG pathway analysis (top 25 by p-value up or down, dashed line is p = 0.05)
+
+```{r, fig.width=10, fig.height=8}
+suppressWarnings(fit_kegga_IhdRV_minus_donorLV <- kegga(vfit, 
+                                                        coef = "IhdRV_minus_donorLV", 
+                                                        species = "Hs",
+                                                        geneid = "GeneID"))
+pathPval(fit_kegga_IhdRV_minus_donorLV, pCutoff = 1e-2, topUpN = 25, topDownN = 25)
+```
+
+
+KEGG pathway analysis table:
+
+```{r}
+fit_kegga_IhdRV_minus_donorLV_table <- topKEGG(fit_kegga_IhdRV_minus_donorLV, number = Inf)
+
+mutate(fit_kegga_IhdRV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  datatable()
+```
+
+GO analysis (p-value less than equal to 10e-4 in the plot)
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+
+suppressWarnings(fit_go_IhdRV_minus_donorLV <- goana(vfit, 
+                                                     coef = "IhdRV_minus_donorLV", 
+                                                     species = "Hs",
+                                                     geneid = "GeneID"))
+goPval(fit_go_IhdRV_minus_donorLV, pCutoff = 1e-4, topUpN = 25, topDownN = 25)
+```
+
+GO analysis table (only displaying terms with a p-value less than or equal to 1e-5 in either regulation direction):
+
+```{r}
+fit_go_IhdRV_minus_donorLV_table <- topGO(fit_go_IhdRV_minus_donorLV, number = Inf)
+
+mutate(fit_go_IhdRV_minus_donorLV_table, P.Up = signif(P.Up, 2), P.Down = signif(P.Down, 2)) |> 
+  filter(P.Up <= 1e-5 | P.Down <= 1e-5) |> 
+  datatable()
+```
+
+
+```{r, eval = FALSE}
+# # write DE topTable
+# write.csv(fit_IhdRV_minus_donorLV, file = here("rob_tables/rnaseq/230613-IhdRV_minus_donorLV_DE.csv"),
+#           row.names = FALSE)
+# # write KEGG
+# write.csv(fit_kegga_IhdRV_minus_donorLV_table,
+#           file = here("rob_tables/rnaseq/230613-IhdRV_minus_donorLV_KEGG.csv"))
+# # write GO by p<= 0.05
+# filter(fit_go_IhdRV_minus_donorLV_table, P.Up <= 0.05 | P.Down <= 0.05) |>
+#   write.csv(file = here("rob_tables/rnaseq/230613-IhdRV_minus_donorLV_GOTERMS(P_less_0.05).csv"))
+```
+
+
+
+
+
+# Session information
+
+```{r}
+sessioninfo::session_info()
+```
+
+
+
